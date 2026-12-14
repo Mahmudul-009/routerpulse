@@ -51,6 +51,48 @@ apk add --allow-untrusted ./luci-app-routerpulse-1.0.0-r17.apk
 
 Then open LuCI and select **Status → RouterPulse** (or use the RouterPulse landing page if your firmware redirects there). Refresh the browser if cached page assets appear stale. Installation starts/enables the RouterPulse service; no router credentials are stored in this repository.
 
+## Install from a phone or PC
+
+Download the APK from the [r17 release](https://github.com/Mahmudul-009/routerpulse/releases/tag/1.0.0-r17) to your device first. These commands require OpenWrt 25.12 or a compatible build with the `apk` package manager.
+
+### Android with Termux
+
+In Termux, install SSH tools and allow access to phone storage:
+
+```sh
+pkg update
+pkg install openssh
+termux-setup-storage
+```
+
+Then copy the downloaded APK from Android's Download folder to the router and install it:
+
+```sh
+scp /sdcard/Download/luci-app-routerpulse-1.0.0-r17.apk root@192.168.1.1:/tmp/
+ssh root@192.168.1.1 'apk add --allow-untrusted /tmp/luci-app-routerpulse-1.0.0-r17.apk'
+```
+
+Replace `192.168.1.1` with the router's address. The router must be reachable from the phone and SSH/Dropbear must be enabled. Enter the router's root password when prompted.
+
+### Android with Termius
+
+Download the APK to the phone. In Termius, connect to the router over SSH/SFTP (host: router IP, username: `root`). Upload the APK to `/tmp/`, open the host's SSH terminal, then run:
+
+```sh
+apk add --allow-untrusted /tmp/luci-app-routerpulse-1.0.0-r17.apk
+```
+
+### Windows PC terminal
+
+Download the APK to the PC. In PowerShell or Windows Terminal, run:
+
+```powershell
+scp .\luci-app-routerpulse-1.0.0-r17.apk root@192.168.1.1:/tmp/
+ssh root@192.168.1.1 "apk add --allow-untrusted /tmp/luci-app-routerpulse-1.0.0-r17.apk"
+```
+
+Change the IP if needed. Windows OpenSSH Client and router SSH access are required. You can also use another SCP/SFTP client to upload the APK to `/tmp/`, then run the install command in the router's SSH terminal.
+
 ## Build from source
 
 Build on Linux with the official OpenWrt 25.12.6 SDK for `ramips/mt7621`. The expected SDK archive name is:
