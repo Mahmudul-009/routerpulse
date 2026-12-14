@@ -1,0 +1,17 @@
+{
+  "luci-app-routerpulse": {
+    "description": "Access to the RouterPulse dashboard",
+    "read": {
+      "ubus": {
+        "system": ["info"],
+        "luci": ["getFeatures"]
+      },
+      "uci": ["routerpulse", "firewall"]
+    },
+    "write": {
+      "uci": ["routerpulse", "firewall"]
+    }
+  }
+}
+
+

@@ -1,0 +1,116 @@
+#!/usr/bin/lua
+-- Event driven monitor: persistent writes happen only when a state changes.
+local json = require "luci.jsonc"
+local base = "/etc/routerpulse"
+local events_file = base .. "/events.csv"
+local online_file = base .. "/online-devices.tsv"
+local known_file = base .. "/known-devices.txt"
+local wan_file = base .. "/wan-monitor.tsv"
+local prune_file = base .. "/last-prune-day"
+os.execute("mkdir -p " .. base)
+
+local function read(path)
+  local f=io.open(path,"r"); if not f then return "" end
+  local s=f:read("*a") or ""; f:close(); return s
+end
+local function write(path,s)
+  local f=io.open(path,"w"); if not f then return false end
+  f:write(s); f:close(); return true
+end
+local function run(s)
+  local p=io.popen(s .. " 2>/dev/null"); if not p then return "" end
+  local v=p:read("*a") or ""; p:close(); return (v:gsub("%s+$",""))
+end
+local function safe(s)
+  return tostring(s or ""):gsub("[,\r\n\t]"," "):gsub("%s+"," ")
+end
+local function valid_mac(m)
+  return type(m)=="string" and m:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$")
+end
+local function event(kind,mac,name,detail)
+  local f=io.open(events_file,"a"); if not f then return end
+  f:write(os.time(),",",safe(kind),",",safe(mac),",",safe(name),",",safe(detail),"\n"); f:close()
+end
+local today=os.date("%Y-%m-%d")
+if read(prune_file):gsub("%s+$","")~=today then
+  local cutoff=os.time()-31*86400
+  run("awk -F, -v cutoff="..cutoff.." '$1 >= cutoff' "..events_file.." > "..events_file..".tmp && mv "..events_file..".tmp "..events_file)
+  run("find "..base.."/traffic -type f -name '*.csv' -mtime +31 -exec rm -f {} \\; 2>/dev/null")
+  write(prune_file,today.."\n")
+end
+
+-- Build current online set from wireless associations and fresh neighbor entries.
+local online,names,ips={},{},{}
+for line in run("ubus list 'hostapd.*'"):gmatch("([^\n]+)") do
+  local object=line:match("^(hostapd%.[%w_.%-]+)$")
+  if object then
+    local result=json.parse(run("ubus call "..object.." get_clients"))
+    for mac in pairs(result and result.clients or {}) do
+      mac=mac:lower(); if valid_mac(mac) then online[mac]=true end
+    end
+  end
+end
+for line in read("/tmp/dhcp.leases"):gmatch("([^\n]+)") do
+  local expiry,mac,ip,host=line:match("^(%d+)%s+(%x%x:%x%x:%x%x:%x%x:%x%x:%x%x)%s+(%S+)%s+(.*)$")
+  if mac then mac=mac:lower(); names[mac]=host~="*" and host or mac; ips[mac]=ip end
+end
+for line in run("ip neigh show"):gmatch("([^\n]+)") do
+  local ip,mac,state=line:match("^(%S+).-lladdr (%x%x:%x%x:%x%x:%x%x:%x%x:%x%x) (%u+)$")
+  if ip and mac and (state=="REACHABLE" or state=="DELAY" or state=="PROBE") then
+    mac=mac:lower(); online[mac]=true; ips[mac]=ip; names[mac]=names[mac] or mac
+  end
+end
+local current={}
+for mac in pairs(online) do
+  current[#current+1]=mac.."\t"..safe(names[mac] or mac).."\t"..safe(ips[mac] or "")
+end
+table.sort(current)
+local current_text=table.concat(current,"\n")..(#current>0 and "\n" or "")
+local previous={}
+for line in read(online_file):gmatch("([^\n]+)") do
+  local mac,name,ip=line:match("^([^\t]+)\t([^\t]*)\t([^\t]*)$")
+  if mac then previous[mac]={name=name,ip=ip} end
+end
+local current_map={}
+for _,line in ipairs(current) do
+  local mac,name,ip=line:match("^([^\t]+)\t([^\t]*)\t([^\t]*)$"); current_map[mac]={name=name,ip=ip}
+  if not previous[mac] then
+    local known=read(known_file)
+    if not known:find("\n"..mac.."\n",1,true) and not known:match("^"..mac.."\n") then
+      local f=io.open(known_file,"a"); if f then f:write(mac,"\n"); f:close() end
+      event("new_device",mac,name,"First seen online; IP "..ip)
+    else event("device_online",mac,name,"Online; IP "..ip) end
+  end
+end
+for mac,old in pairs(previous) do if not current_map[mac] then event("device_offline",mac,old.name,"Offline; last IP "..old.ip) end end
+if current_text~=read(online_file) then write(online_file,current_text) end
+
+-- Determine WAN health and retain outage duration plus the first recovery RTT.
+local status=json.parse(run("ubus call network.interface.wan status")) or json.parse(run("ubus call network.interface.wan6 status")) or {}
+local host=run("uci -q get routerpulse.main.ping_host"); if not host:match("^[%w%.:%-]+$") then host="1.1.1.1" end
+local ping=run("ping -c 1 -W 2 "..host)
+local rtt=tonumber(ping:match("time[=<]([%d%.]+)%s*ms"))
+local healthy=status.up==true and rtt~=nil
+local prev=read(wan_file); local old_state,old_fails,old_start=prev:match("^(%a+)\t(%d+)\t(%d+)")
+local state=old_state or (healthy and "up" or "down"); local fails=tonumber(old_fails) or 0; local outage=tonumber(old_start) or 0
+local now=os.time()
+if not old_state then
+  if not healthy then outage=now; event("wan_down","","WAN","Monitoring started while WAN/Internet was unavailable") end
+  state=healthy and "up" or "down"; fails=healthy and 0 or 3
+elseif healthy then
+  fails=0
+  if state=="down" then
+    local duration=math.max(0,now-outage)
+    event("wan_restored","","WAN",string.format("Outage %dm %ds; recovery RTT %.2f ms",math.floor(duration/60),duration%60,rtt))
+    state="up"; outage=0
+  end
+else
+  fails=fails+1
+  if state=="up" and (status.up~=true or fails>=3) then
+    outage=now-(fails>1 and (fails-1)*60 or 0); state="down"
+    event("wan_down","","WAN",status.up==true and "Internet probe failed repeatedly" or "WAN interface is down")
+  end
+end
+local wan_text=state.."\t"..fails.."\t"..outage.."\n"
+if wan_text~=prev then write(wan_file,wan_text) end
+

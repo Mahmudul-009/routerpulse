@@ -1,0 +1,4 @@
+#!/bin/sh
+# Installed by RouterPulse. cron reads this file when cron is restarted.
+0 */12 * * * root /usr/sbin/vnstat_backup >/dev/null 2>&1
+

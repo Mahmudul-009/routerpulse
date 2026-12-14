@@ -1,0 +1,33 @@
+#!/bin/sh
+# Five-minute samples survive restarts in persistent storage and flush hourly.
+DIR=/etc/routerpulse
+mkdir -p "$DIR/traffic"
+NOW="$(date +%s)"; DAY="$(date +%F)"
+CUR=/tmp/routerpulse-current.tsv
+PREV="$DIR/traffic-prev.tsv"
+PENDING="$DIR/traffic-pending.csv"
+LAN="$(uci -q get network.lan.device)"; [ -n "$LAN" ] || LAN=br-lan
+WAN="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+[ -n "$WAN" ] || WAN="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.device' 2>/dev/null)"
+{
+  for spec in "lan:$LAN" "wan:$WAN"; do
+    kind="${spec%%:*}"; dev="${spec#*:}"
+    [ -r "/sys/class/net/$dev/statistics/rx_bytes" ] || continue
+    printf 'iface\t%s:%s\t%s\t%s\n' "$kind" "$dev" "$(cat "/sys/class/net/$dev/statistics/rx_bytes")" "$(cat "/sys/class/net/$dev/statistics/tx_bytes")"
+  done
+  if command -v nlbw >/dev/null 2>&1; then
+    nlbw -c csv -g mac -o mac -n -q 2>/dev/null | awk -F '\t' 'NR==1 {for(i=1;i<=NF;i++) h[$i]=i; next} {m=$(h["mac"]);r=$(h["rx_bytes"]);t=$(h["tx_bytes"]);if(m ~ /^[0-9a-fA-F:]+$/)printf "device\t%s\t%s\t%s\n",tolower(m),r,t}'
+  fi
+} > "$CUR"
+if [ -s "$PREV" ]; then
+  awk -F '\t' -v now="$NOW" -v pending="$PENDING" '
+    FNR==NR {old[$1 SUBSEP $2]=$3 FS $4;next}
+    {split(old[$1 SUBSEP $2],p,FS);rx=$3;tx=$4;if(p[1]!=""){rx-=p[1];tx-=p[2];if(rx<0)rx=$3;if(tx<0)tx=$4}if(rx<0)rx=0;if(tx<0)tx=0;printf "%s,%s,%s,%d,%d\n",now,$1,$2,rx,tx >> pending}
+  ' "$PREV" "$CUR"
+fi
+cp "$CUR" "$PREV"
+if [ "$(date +%M)" = 00 ] && [ -s "$PENDING" ]; then
+  cat "$PENDING" >> "$DIR/traffic/$DAY.csv"; : > "$PENDING"
+  find "$DIR/traffic" -type f -name '*.csv' -mtime +31 -exec rm -f {} \; 2>/dev/null
+fi
+

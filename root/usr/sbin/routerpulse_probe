@@ -1,0 +1,22 @@
+#!/bin/sh
+# Lightweight hourly ISP sample; keep a rolling 31 days on persistent storage.
+HISTORY=/etc/routerpulse/isp-history.csv
+mkdir -p /etc/routerpulse
+OUT="$(ping -c 10 -W 1 1.1.1.1 2>/dev/null)"
+LOSS="$(printf '%s\n' "$OUT" | sed -n 's/.*\([0-9][0-9]*\)% packet loss.*/\1/p' | tail -n 1)"
+case "$LOSS" in ''|100) OUT="$(ping -c 3 -W 1 8.8.8.8 2>/dev/null)"; LOSS="$(printf '%s\n' "$OUT" | sed -n 's/.*\([0-9][0-9]*\)% packet loss.*/\1/p' | tail -n 1)";; esac
+STATS="$(printf '%s\n' "$OUT" | sed -n 's/.*= *\([0-9.]*\)\/\([0-9.]*\)\/\([0-9.]*\)\/\{0,1\}\([0-9.]*\) ms.*/\1,\2,\3,\4/p' | tail -n 1)"
+[ -n "$LOSS" ] || LOSS=100
+if [ -n "$STATS" ]; then
+  OLDIFS="$IFS"; IFS=,; set -- $STATS; IFS="$OLDIFS"
+  AVG="$2"; JITTER="${4:-0}"
+  if [ "$JITTER" = 0 ]; then
+    JITTER="$(printf '%s\n' "$OUT" | awk '/time[=<]/ { v=$0; sub(/^.*time[=<]/,"",v); sub(/[^0-9.].*$/,"",v); if (v ~ /^[0-9.]+$/) { if (n) total += (v-prev < 0 ? prev-v : v-prev); prev=v; n++ } } END { if (n > 1) printf "%.3f", total/(n-1); else print 0 }')"
+  fi
+else
+  AVG=0; JITTER=0
+fi
+SCORE="$(awk -v a="$AVG" -v j="$JITTER" -v l="$LOSS" 'BEGIN{s=int(100-(a>200?200:a)*.15-j*.8-l*.8);if(s<0)s=0;print s}')"
+CUTOFF=$(($(date +%s) - 31 * 86400))
+{ awk -F, -v cutoff="$CUTOFF" '$1 >= cutoff' "$HISTORY" 2>/dev/null; printf '%s,%s,%s,%s,%s\n' "$(date +%s)" "$AVG" "$LOSS" "$JITTER" "$SCORE"; } > "$HISTORY.tmp" && mv "$HISTORY.tmp" "$HISTORY"
+

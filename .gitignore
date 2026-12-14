@@ -1,0 +1,12 @@
+# OpenWrt SDK build output and local-only files
+/bin/
+/build_dir/
+/staging_dir/
+/tmp/
+*.ipk
+*.apk.tmp
+*.swp
+*~
+.DS_Store
+Thumbs.db
+

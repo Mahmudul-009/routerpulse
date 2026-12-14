@@ -1,0 +1,90 @@
+#!/bin/sh
+# Enforce per-device block, quota and schedule policies; refresh per-device nft byte caps.
+CONFIG=routerpulse
+STATE=/etc/routerpulse/quota-state
+mkdir -p "$STATE"
+NOW="$(date +%s)"; DAY="$(date +%F)"; DOW="$(date +%u)"; MINUTE="$(date +%H:%M)"
+LEASES=/tmp/routerpulse-leases.tsv
+awk 'NF>=4 {print tolower($2) "\t" $3}' /tmp/dhcp.leases 2>/dev/null > "$LEASES"
+COUNTS=/tmp/routerpulse-nlbw.tsv
+if command -v nlbw >/dev/null 2>&1; then
+  nlbw -c csv -g mac -o mac -n -q 2>/dev/null | awk -F '\t' 'NR==1 { for(i=1;i<=NF;i++){h[$i]=i} next } {m=$(h["mac"]);r=$(h["rx_bytes"]);t=$(h["tx_bytes"]); if(m ~ /^[0-9a-fA-F:]+$/) print tolower(m) "\t" r "\t" t}' > "$COUNTS"
+else : > "$COUNTS"; fi
+TMP=/etc/nftables.d/90-routerpulse.nft
+mkdir -p /etc/nftables.d
+N=/tmp/routerpulse-nft.$$
+WAN="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+[ -n "$WAN" ] || WAN="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.device' 2>/dev/null)"
+printf '%s' "$WAN" | grep -Eq '^[A-Za-z0-9_.:-]+$' || WAN=""
+LAN="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+[ -n "$LAN" ] || LAN="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.device' 2>/dev/null)"
+[ -n "$LAN" ] || LAN="$(uci -q get network.lan.device)"
+[ -n "$LAN" ] || LAN="br-lan"
+printf '%s' "$LAN" | grep -Eq '^[A-Za-z0-9_.:-]+$' || LAN=""
+{
+  echo 'chain routerpulse_forward {'
+  echo ' type filter hook forward priority filter + 1; policy accept;'
+  uci -q show "$CONFIG" | sed -n 's/^routerpulse\.\([^.=]*\)=device$/\1/p' | while read sid; do
+    mac="$(uci -q get "$CONFIG.$sid.mac")"; [ -n "$mac" ] || continue
+    printf '%s' "$mac" | grep -Eq '^[0-9A-Fa-f:]+$' || continue
+    blocked="$(uci -q get "$CONFIG.$sid.blocked")"
+    if [ "$blocked" = 1 ] && [ -n "$WAN" ] && [ -n "$LAN" ]; then
+      printf '  iifname "%s" oifname "%s" ether saddr %s reject\n' "$LAN" "$WAN" "$mac"
+    fi
+    up="$(uci -q get "$CONFIG.$sid.up_mbps")"; down="$(uci -q get "$CONFIG.$sid.down_mbps")"
+    ip="$(awk -v m="$mac" '$1==m{print $2;exit}' "$LEASES")"
+    case "$ip" in *[!0-9.]*|'') continue;; esac
+    case "$up" in ''|0|*[!0-9.]*) up=0;; esac; case "$down" in ''|0|*[!0-9.]*) down=0;; esac
+    [ "$up" != 0 ] && [ -n "$LAN" ] && printf '  iifname "%s" ip saddr %s limit rate over %s bytes/second drop\n' "$LAN" "$ip" "$((up*125000))"
+    [ "$down" != 0 ] && [ -n "$LAN" ] && printf '  oifname "%s" ip daddr %s limit rate over %s bytes/second drop\n' "$LAN" "$ip" "$((down*125000))"
+  done
+  echo '}'
+} > "$N"
+if ! cmp -s "$N" "$TMP"; then
+  mv "$N" "$TMP"
+  if ! /etc/init.d/firewall reload >/dev/null 2>&1; then
+    logger -t routerpulse "firewall reload failed while applying device block/rate policy"
+    exit 1
+  fi
+else rm -f "$N"; fi
+changed=0
+uci -q show "$CONFIG" | sed -n 's/^routerpulse\.\([^.=]*\)=device$/\1/p' | while read sid; do
+  mac="$(uci -q get "$CONFIG.$sid.mac")"; [ -n "$mac" ] || continue
+  blocked="$(uci -q get "$CONFIG.$sid.blocked")"; reason=""
+  [ "$blocked" = 1 ] && reason=manual
+  start="$(uci -q get "$CONFIG.$sid.schedule_start")"; end="$(uci -q get "$CONFIG.$sid.schedule_end")"; days="$(uci -q get "$CONFIG.$sid.schedule_days")"
+  if [ -n "$start" ] && [ -n "$end" ] && ! printf '%s' "$days" | tr ',' '\n' | grep -qx "$DOW"; then reason=schedule; fi
+  if [ -n "$start" ] && [ -n "$end" ] && [ -z "$reason" ]; then
+    cur="$(printf '%s' "$MINUTE" | tr -d :)"; lo="$(printf '%s' "$start" | tr -d :)"; hi="$(printf '%s' "$end" | tr -d :)"
+    if [ "$lo" -le "$hi" ]; then [ "$cur" -lt "$lo" ] || [ "$cur" -ge "$hi" ]; outside=$?
+    else [ "$cur" -lt "$lo" ] && [ "$cur" -ge "$hi" ]; outside=$?
+    fi
+    [ "${outside:-0}" -eq 0 ] && reason=schedule
+  fi
+  quota="$(uci -q get "$CONFIG.$sid.quota_mb")"; period="$(uci -q get "$CONFIG.$sid.quota_period")"; [ -n "$quota" ] || quota=0
+  if [ "$quota" -gt 0 ] 2>/dev/null; then
+    cur="$(awk -F '\t' -v m="$mac" '$1==m{print $2 " " $3;exit}' "$COUNTS")"; set -- $cur; rx=${1:-0}; tx=${2:-0}
+    if [ "$period" = daily ]; then
+      file="$STATE/$sid.daily"; old="$(cat "$file" 2>/dev/null)"; set -- $old; if [ "$1" != "$DAY" ]; then printf '%s %s %s\n' "$DAY" "$rx" "$tx" > "$file"; base_rx=$rx; base_tx=$tx; else base_rx=${2:-$rx}; base_tx=${3:-$tx}; fi
+      if [ "$rx" -lt "$base_rx" ] || [ "$tx" -lt "$base_tx" ]; then base_rx=$rx; base_tx=$tx; printf '%s %s %s\n' "$DAY" "$rx" "$tx" > "$file"; fi
+      used=$(( (rx-base_rx) + (tx-base_tx) )); [ "$used" -ge 0 ] || used=0
+    else used=$((rx+tx)); fi
+    limit=$((quota*1048576)); [ "$used" -ge "$limit" ] && [ -z "$reason" ] && reason=quota
+  fi
+  old="$(uci -q get "$CONFIG.$sid.active_reason")"; [ "$old" = "$reason" ] && continue
+  if [ -n "$reason" ]; then
+    if [ "$reason" = manual ]; then
+      # Manual blocks are compiled into the WAN-only nftables chain above.
+      uci -q delete "firewall.rp_block_$sid"
+    else
+      uci -q set "firewall.rp_block_$sid=rule"; uci -q set "firewall.rp_block_$sid.name=RouterPulse-$sid"; uci -q set "firewall.rp_block_$sid.src=lan"; uci -q set "firewall.rp_block_$sid.dest=wan"; uci -q set "firewall.rp_block_$sid.src_mac=$mac"; uci -q set "firewall.rp_block_$sid.target=REJECT"; uci -q set "firewall.rp_block_$sid.family=any"
+    fi
+    uci -q set "$CONFIG.$sid.active_blocked=1"; uci -q set "$CONFIG.$sid.active_reason=$reason"
+  else
+    uci -q delete "firewall.rp_block_$sid"; uci -q set "$CONFIG.$sid.active_blocked=0"; uci -q set "$CONFIG.$sid.active_reason="
+  fi
+  uci -q commit firewall || exit 1; uci -q commit "$CONFIG" || exit 1
+  /etc/init.d/firewall reload >/dev/null 2>&1 || { logger -t routerpulse "firewall reload failed for $mac"; exit 1; }
+ done
+
+

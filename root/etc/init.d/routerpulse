@@ -1,0 +1,31 @@
+#!/bin/sh /etc/rc.common
+START=99
+
+start() {
+	mkdir -p /etc/vnstat-backups
+	[ -f /etc/crontabs/root ] || touch /etc/crontabs/root
+	# Remove the pre-r5 hourly sampler entry to avoid duplicate snapshots.
+	sed -i '\|17 \* \* \* \* /usr/sbin/routerpulse_traffic_sample|d' /etc/crontabs/root
+	# Remove the DNS archive job from previous package releases.
+	sed -i '\|/usr/sbin/routerpulse_dns_archive|d' /etc/crontabs/root
+	grep -Fqx '0 */12 * * * /usr/sbin/vnstat_backup' /etc/crontabs/root || \
+		echo '0 */12 * * * /usr/sbin/vnstat_backup' >> /etc/crontabs/root
+	grep -Fqx '7 * * * * /usr/sbin/routerpulse_probe' /etc/crontabs/root || \
+		echo '7 * * * * /usr/sbin/routerpulse_probe' >> /etc/crontabs/root
+	grep -Fqx '*/5 * * * * /usr/sbin/routerpulse_traffic_sample' /etc/crontabs/root || \
+		echo '*/5 * * * * /usr/sbin/routerpulse_traffic_sample' >> /etc/crontabs/root
+	grep -Fqx '* * * * * /usr/sbin/routerpulse_enforce' /etc/crontabs/root || \
+		echo '* * * * * /usr/sbin/routerpulse_enforce' >> /etc/crontabs/root
+	grep -Fqx '* * * * * /usr/sbin/routerpulse_monitor' /etc/crontabs/root || \
+		echo '* * * * * /usr/sbin/routerpulse_monitor' >> /etc/crontabs/root
+	/usr/sbin/routerpulse_traffic_sample >/dev/null 2>&1 || true
+	/usr/sbin/routerpulse_monitor >/dev/null 2>&1 || true
+	/etc/init.d/cron restart 2>/dev/null || true
+}
+
+stop() {
+	[ -f /etc/crontabs/root ] && sed -i '\|/usr/sbin/routerpulse_probe|d;\|/usr/sbin/routerpulse_traffic_sample|d;\|/usr/sbin/routerpulse_enforce|d;\|/usr/sbin/routerpulse_monitor|d;\|/usr/sbin/routerpulse_dns_archive|d' /etc/crontabs/root
+	/etc/init.d/cron restart 2>/dev/null || true
+}
+
+

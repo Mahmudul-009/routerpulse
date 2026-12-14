@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+dir=/etc/vnstat-backups
+[ -d "$dir" ] || { echo "No backup directory found" >&2; exit 1; }
+if [ "${1:-}" != "" ]; then archive=$1; else archive=$(ls -1t "$dir"/vnstat-*.tar.gz 2>/dev/null | head -n 1 || true); fi
+[ -n "${archive:-}" ] && [ -f "$archive" ] || { echo "No vnStat backup found" >&2; exit 1; }
+# Reject absolute paths, parent traversal, and unexpected top-level entries.
+entries=$(tar -tzf "$archive") || { echo "Invalid backup archive" >&2; exit 1; }
+printf '%s\n' "$entries" | awk 'BEGIN{ok=1} /^\// || /(^|\/)\.\.(\/|$)/ {ok=0} !/^vnstat(\/|$)/ {ok=0} END{exit !ok}' || { echo "Unsafe archive paths" >&2; exit 1; }
+target=/var/lib
+[ -d /var/lib/vnstat ] || target=/var/run
+mkdir -p "$target"
+tar -xzf "$archive" -C "$target"
+/etc/init.d/vnstat restart >/dev/null 2>&1 || true
+echo "Restored: $archive"
+

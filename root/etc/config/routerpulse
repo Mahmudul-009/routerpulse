@@ -1,0 +1,6 @@
+config routerpulse 'main'
+	option backup_dir '/etc/vnstat-backups'
+	option backup_interval '12'
+	option cache_hours '12'
+	option ping_host '1.1.1.1'
+

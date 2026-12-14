@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+src=/var/lib/vnstat
+[ -d "$src" ] || src=/var/run/vnstat
+[ -d "$src" ] || { echo "vnStat database directory not found" >&2; exit 1; }
+out=/etc/vnstat-backups
+mkdir -p "$out"
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+tmp="$out/.vnstat-$ts.tar.gz.tmp"
+tar -czf "$tmp" -C "$(dirname "$src")" "$(basename "$src")"
+mv "$tmp" "$out/vnstat-$ts.tar.gz"
+printf '%s\n' "$ts" > "$out/last-backup"
+chmod 600 "$out/vnstat-$ts.tar.gz" "$out/last-backup"
+ls -1t "$out"/vnstat-*.tar.gz 2>/dev/null | sed -n '15,$p' | while IFS= read -r old; do rm -f "$old"; done
+echo "Backup saved: $out/vnstat-$ts.tar.gz"
+
